@@ -8,7 +8,9 @@ defmodule Tango.VaultTest do
 
   use ExUnit.Case, async: true
 
+  alias Cloak.Ciphers.AES.GCM
   alias Tango.Vault
+  alias Tango.Vault.DecryptionError
 
   describe "encrypt/1 and decrypt/1" do
     test "encrypts and decrypts data successfully" do
@@ -95,16 +97,74 @@ defmodule Tango.VaultTest do
       ]
 
       for bad_data <- malformed_data do
-        result = Vault.decrypt(bad_data)
-        assert {:error, _reason} = result
-        assert elem(result, 0) == :error
+        assert {:error, :decryption_failed} = Vault.decrypt(bad_data)
       end
     end
 
-    test "rejects ciphertext with an intact header and invalid authentication tag" do
-      encrypted = Vault.encrypt("valid_token_data")
-      assert {:error, :decryption_failed} = Vault.decrypt(encrypted <> "extra_bytes")
+    test "rejects non-binary input" do
+      for bad_data <- [nil, 123, :atom, %{}] do
+        assert {:error, :decryption_failed} = Vault.decrypt(bad_data)
+      end
     end
+
+    test "rejects tampered ciphertext that keeps a valid header" do
+      plaintext = "valid_token_data"
+      encrypted = Vault.encrypt(plaintext)
+
+      # Cloak layout: key tag | 12-byte IV | 16-byte GCM tag | ciphertext
+      header_size = byte_size(encrypted) - 12 - 16 - byte_size(plaintext)
+      iv_at = header_size
+      tag_at = header_size + 12
+      body_at = header_size + 12 + 16
+
+      tampered = %{
+        "appended bytes" => encrypted <> "extra_bytes",
+        "truncated by one byte" => binary_part(encrypted, 0, byte_size(encrypted) - 1),
+        "truncated to header and IV" => binary_part(encrypted, 0, tag_at),
+        "flipped IV bit" => flip_bit(encrypted, iv_at),
+        "flipped GCM tag bit" => flip_bit(encrypted, tag_at),
+        "flipped ciphertext bit" => flip_bit(encrypted, body_at)
+      }
+
+      for {label, ciphertext} <- tampered do
+        assert {:error, :decryption_failed} = Vault.decrypt(ciphertext), label
+      end
+    end
+
+    test "rejects ciphertext encrypted with a different key" do
+      {:ok, foreign} =
+        GCM.encrypt("valid_token_data",
+          tag: "AES.GCM.V1",
+          key: :crypto.strong_rand_bytes(32),
+          iv_length: 12
+        )
+
+      assert {:error, :decryption_failed} = Vault.decrypt(foreign)
+    end
+  end
+
+  describe "decrypt!/1" do
+    test "returns plaintext for valid ciphertext" do
+      assert "token" = Vault.decrypt!(Vault.encrypt("token"))
+    end
+
+    test "raises instead of returning :error for tampered ciphertext" do
+      encrypted = Vault.encrypt("token")
+
+      assert_raise DecryptionError, fn ->
+        Vault.decrypt!(encrypted <> "extra_bytes")
+      end
+    end
+
+    test "raises for malformed ciphertext without echoing it" do
+      error = assert_raise DecryptionError, fn -> Vault.decrypt!("not_encrypted") end
+      refute Exception.message(error) =~ "not_encrypted"
+    end
+  end
+
+  defp flip_bit(binary, index) do
+    <<head::binary-size(index), byte, rest::binary>> = binary
+    <<head::binary, Bitwise.bxor(byte, 1), rest::binary>>
   end
 
   describe "get_encryption_key/0" do
@@ -245,8 +305,6 @@ defmodule Tango.VaultTest do
 
       # Test that decryption works for valid data
       assert {:ok, ^plaintext} = Vault.decrypt(encrypted)
-
-      # Note: Cloak may handle some corruption gracefully, focusing on successful operation
     end
   end
 

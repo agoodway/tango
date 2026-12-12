@@ -39,9 +39,17 @@ defmodule Tango.Types.EncryptedBinaryTest do
       assert {:ok, ^plaintext} = EncryptedBinary.load(encrypted)
     end
 
+    test "round-trips empty and multibyte strings through dump and load" do
+      for plaintext <- ["", "tökén-🔐"] do
+        {:ok, encrypted} = EncryptedBinary.dump(plaintext)
+        assert {:ok, ^plaintext} = EncryptedBinary.load(encrypted)
+      end
+    end
+
     test "handles decryption errors" do
       {:ok, encrypted} = EncryptedBinary.dump("token")
       assert :error = EncryptedBinary.load(encrypted <> "extra_bytes")
+      assert :error = EncryptedBinary.load(binary_part(encrypted, 0, byte_size(encrypted) - 1))
 
       # Invalid encrypted data should return :error
       assert :error = EncryptedBinary.load("invalid_encrypted_data")
