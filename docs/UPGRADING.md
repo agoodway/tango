@@ -2,6 +2,35 @@
 
 Newest version first. For new installs, see [SETUP.md](SETUP.md).
 
+## Upgrading to 0.4.4
+
+Use `{:tango, "~> 0.4.4"}`. This is a security fix with no schema change: 0.4.2
+through 0.4.4 all use revised V04, so upgrading from 0.4.1 needs no migration.
+
+Cloak's AES-GCM cipher reports a failed authentication check as a successful
+decryption of the atom `:error`. Before 0.4.4, Tango passed that through, so
+tampered ciphertext or a row encrypted with a different key loaded into
+`access_token`, `refresh_token`, or `client_secret` as `:error`. A connection
+with an undecryptable refresh token still counted as refreshable.
+
+- `Tango.Vault.decrypt/1` returns `{:ok, plaintext}` or
+  `{:error, :decryption_failed}`. Earlier releases returned exception message
+  strings for malformed input, and those strings could contain the ciphertext.
+  Match on `:decryption_failed`, not on message text.
+- `Tango.Vault.decrypt!/1` raises `Tango.Vault.DecryptionError` instead of
+  returning `:error`. The message never includes the ciphertext.
+- Operational failures such as `Cloak.VaultNotStarted` are raised from both
+  functions rather than reported as bad data.
+- `Tango.Types.EncryptedBinary.load/1` returns `:error` for undecryptable
+  values, so Ecto raises `ArgumentError` when loading such a row. A single bad
+  row fails the whole query, including `refresh_expiring_connections/0`, which
+  loads a batch of connections with their providers. Ecto's message includes
+  the stored value, so keep it out of logs and error reports.
+
+Before upgrading, check that the configured `encryption_key` matches the key the
+stored rows were written with. Rows that 0.4.3 silently loaded as `:error` will
+now raise. Revoke and reauthorize connections that cannot be decrypted.
+
 ## Upgrading to 0.4.1
 
 Use `{:tango, "~> 0.4.1"}`. Ordinary direct credential connections and staged
