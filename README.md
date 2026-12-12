@@ -31,7 +31,7 @@ Add `tango` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:tango, github: "agoodway/tango", ref: "b8fdd64b1258da94d4be651e07373b7210a5624a"}
+    {:tango, "~> 0.4.3"}
   ]
 end
 ```
