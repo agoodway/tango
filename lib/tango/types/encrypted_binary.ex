@@ -18,8 +18,8 @@ defmodule Tango.Types.EncryptedBinary do
 
   def load(encrypted_value) when is_binary(encrypted_value) do
     case Tango.Vault.decrypt(encrypted_value) do
-      {:ok, decrypted} -> {:ok, decrypted}
-      {:error, _reason} -> :error
+      {:ok, plaintext} when is_binary(plaintext) -> {:ok, plaintext}
+      _ -> :error
     end
   end
 

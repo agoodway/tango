@@ -34,7 +34,10 @@ defmodule Tango.Vault do
   Returns `{:ok, plaintext}` or `{:error, reason}`.
   """
   def decrypt(ciphertext) do
-    {:ok, decrypt!(ciphertext)}
+    case decrypt!(ciphertext) do
+      plaintext when is_binary(plaintext) -> {:ok, plaintext}
+      _ -> {:error, :decryption_failed}
+    end
   rescue
     error -> {:error, Exception.message(error)}
   end

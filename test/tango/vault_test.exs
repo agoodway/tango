@@ -101,30 +101,9 @@ defmodule Tango.VaultTest do
       end
     end
 
-    test "handles corrupted encrypted data" do
-      plaintext = "valid_token_data"
-      encrypted = Vault.encrypt(plaintext)
-
-      # Try different corruption strategies
-      corruption_attempts = [
-        # Truncate the data (remove last 9 characters)
-        String.slice(encrypted, 0..-11//1),
-        # Add extra bytes
-        encrypted <> "extra_bytes",
-        # Replace middle section
-        String.slice(encrypted, 0..10) <> "corrupted" <> String.slice(encrypted, -10..-1//1)
-      ]
-
-      # At least one corruption should fail
-      failures =
-        Enum.count(corruption_attempts, fn corrupted ->
-          case Vault.decrypt(corrupted) do
-            {:error, _} -> true
-            {:ok, _} -> false
-          end
-        end)
-
-      assert failures > 0, "Expected at least one corruption to cause decryption failure"
+    test "rejects ciphertext with an intact header and invalid authentication tag" do
+      encrypted = Vault.encrypt("valid_token_data")
+      assert {:error, :decryption_failed} = Vault.decrypt(encrypted <> "extra_bytes")
     end
   end
 
