@@ -217,6 +217,16 @@ defmodule Tango.AuthorizationConsumeTest do
     end
   end
 
+  test "completion mode cannot be rewritten after issuance", ctx do
+    {session, _} = stage(ctx)
+
+    assert_raise Postgrex.Error, ~r/Immutable Tango binding/, fn ->
+      session
+      |> Ecto.Changeset.change(%{completion_mode: :connection})
+      |> Repo.update!(mode: :savepoint)
+    end
+  end
+
   test "verification rechecks provider and session bindings after verifier returns", ctx do
     mutations = [
       {fn session ->
@@ -234,9 +244,6 @@ defmodule Tango.AuthorizationConsumeTest do
          session
          |> Ecto.Changeset.change(%{expected_subject: "changed-subject"})
          |> Repo.update!()
-       end, :completion_mode_mismatch},
-      {fn session ->
-         session |> Ecto.Changeset.change(%{completion_mode: :connection}) |> Repo.update!()
        end, :completion_mode_mismatch}
     ]
 

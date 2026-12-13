@@ -66,11 +66,14 @@ defmodule Tango.Schemas.OAuthSession do
   ]
 
   schema "tango_oauth_sessions" do
+    field(:attempt_uuid, Ecto.UUID, read_after_writes: true)
+    field(:legacy_identity, :boolean, read_after_writes: true)
+    field(:invalidated_at, :utc_datetime_usec)
     belongs_to(:provider, Tango.Schemas.Provider)
     field(:tenant_id, :string)
-    field(:session_token, :string)
-    field(:state, :string)
-    field(:code_verifier, :string)
+    field(:session_token, :string, redact: true)
+    field(:state, :string, redact: true)
+    field(:code_verifier, :string, redact: true)
     field(:redirect_uri, :string)
     field(:scopes, {:array, :string}, default: [])
     field(:completion_mode, Ecto.Enum, values: [:connection, :consume], default: :connection)
@@ -165,7 +168,7 @@ defmodule Tango.Schemas.OAuthSession do
 
   @doc "Checks if session is valid for use"
   def valid?(%__MODULE__{} = session) do
-    not expired?(session)
+    is_nil(session.invalidated_at) and not expired?(session)
   end
 
   defp validate_expires_at(changeset) do

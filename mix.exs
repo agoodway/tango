@@ -120,7 +120,8 @@ defmodule Tango.MixProject do
         "docs/USAGE.md",
         "docs/AUTHORIZATION.md",
         "docs/API.md",
-        "docs/UPGRADING.md"
+        "docs/UPGRADING.md",
+        "docs/erasure.md"
       ],
       groups_for_extras: [
         Guides: [
@@ -129,7 +130,8 @@ defmodule Tango.MixProject do
           "docs/USAGE.md",
           "docs/AUTHORIZATION.md",
           "docs/API.md",
-          "docs/UPGRADING.md"
+          "docs/UPGRADING.md",
+          "docs/erasure.md"
         ]
       ],
       source_url: @source_url

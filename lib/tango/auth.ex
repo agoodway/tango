@@ -13,6 +13,8 @@ defmodule Tango.Auth do
 
   alias Tango.Schemas.{AuditLog, Connection, OAuthSession}
 
+  @private_query [log: false, telemetry_event: nil]
+
   @type session_result :: {:ok, %OAuthSession{}} | {:error, atom()}
   @type connection_result :: {:ok, %Connection{}} | {:error, atom()}
   @type auth_url_result :: {:ok, String.t()} | {:error, atom()}
@@ -35,7 +37,9 @@ defmodule Tango.Auth do
   @spec create_session(String.t(), String.t(), keyword()) :: session_result()
   def create_session(provider_name, tenant_id, opts \\ [])
       when is_binary(provider_name) and is_binary(tenant_id) do
-    create_session_transaction(provider_name, tenant_id, opts, :legacy)
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: create_session_transaction(provider_name, tenant_id, opts, :legacy)
   end
 
   @doc """
@@ -56,13 +60,18 @@ defmodule Tango.Auth do
            :ok <- Tango.Validation.validate_tenant_id(tenant_id),
            {:ok, provider} <- Tango.Provider.get_provider(provider_name),
            {:ok, oauth_config} <- Tango.Provider.get_oauth_client(provider),
+           :ok <- lock_expected_route(repo, provider.id, tenant_id, opts),
+           {:ok, uuid} <- Tango.Erasure.identity(opts, :attempt_uuid),
            {:ok, validated_opts} <-
              validate_session_options(repo, provider, tenant_id, opts, mode) do
         session_opts =
           validated_opts
           |> Keyword.put(:oauth_client_id, oauth_config.client_id)
 
-        changeset = OAuthSession.create_session(provider.id, tenant_id, session_opts)
+        changeset =
+          OAuthSession.create_session(provider.id, tenant_id, session_opts)
+          |> Tango.Erasure.assign(:attempt_uuid, uuid)
+
         {:ok, %{provider: provider, changeset: changeset}}
       else
         {:error, :not_found} -> {:error, :provider_not_found}
@@ -70,7 +79,10 @@ defmodule Tango.Auth do
       end
     end)
     |> Ecto.Multi.run(:create_session, fn repo, %{validate: %{changeset: changeset}} ->
-      repo.insert(changeset)
+      case repo.insert(changeset, @private_query) do
+        {:error, changeset} -> Tango.Erasure.issuance_error(changeset, :invalid_session)
+        result -> result
+      end
     end)
     |> Ecto.Multi.run(:audit_log, fn repo,
                                      %{validate: %{provider: provider}, create_session: session} ->
@@ -85,6 +97,16 @@ defmodule Tango.Auth do
       {:error, _failed_operation, reason, _changes} ->
         {:error, reason}
     end
+  end
+
+  # A session bound to an existing grant creates a dependency that erasure and
+  # expired cleanup must see. Managed hosts may also rely on a generation lock
+  # freezing their attempt inventory. Other unmanaged starts skip the lock, which
+  # refreshes hold across provider calls.
+  defp lock_expected_route(repo, provider_id, tenant_id, opts) do
+    if Tango.Erasure.managed?() or (is_list(opts) and not is_nil(opts[:expected_connection_id])),
+      do: Tango.ConnectionLock.lock(repo, provider_id, tenant_id),
+      else: :ok
   end
 
   defp validate_session_options(_repo, _provider, _tenant_id, opts, :legacy) do
@@ -266,14 +288,14 @@ defmodule Tango.Auth do
   """
   @spec authorization_url(OAuthSession.t()) :: auth_url_result()
   def authorization_url(%OAuthSession{} = session) do
-    with false <- OAuthSession.expired?(session),
+    with true <- OAuthSession.valid?(session),
          redirect_uri when is_binary(redirect_uri) <- session.redirect_uri,
          {:ok, provider} <- Tango.Provider.get_provider_by_id(session.provider_id),
          {:ok, oauth_config} <- Tango.Provider.get_oauth_client(provider),
          :ok <- Tango.Validation.validate_redirect_uri(redirect_uri) do
       build_auth_url(oauth_config, provider, session, redirect_uri, session.scopes)
     else
-      true -> {:error, :session_expired}
+      false -> {:error, :session_expired}
       nil -> {:error, :invalid_redirect_uri}
       error -> error
     end
@@ -381,7 +403,14 @@ defmodule Tango.Auth do
   def exchange_code(state, authorization_code, tenant_id, opts)
       when is_binary(state) and is_binary(authorization_code) and is_binary(tenant_id) and
              is_list(opts) do
-    # Use Ecto.Multi for atomic transaction management
+    if Tango.Erasure.managed?() do
+      {:error, :managed_only}
+    else
+      direct_exchange(state, authorization_code, tenant_id, opts)
+    end
+  end
+
+  defp direct_exchange(state, authorization_code, tenant_id, opts) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:validate, fn _repo, _changes ->
       with :ok <- Tango.Validation.validate_state(state),
@@ -441,8 +470,9 @@ defmodule Tango.Auth do
                                                  token_response: token_response
                                                }
                                              } ->
-      # Atomic connection creation with revocation
-      create_connection_from_token_atomic(repo, provider.id, session.tenant_id, token_response)
+      with :ok <- lock_exchanged_session(repo, session) do
+        create_connection_from_token_atomic(repo, provider.id, session.tenant_id, token_response)
+      end
     end)
     |> Ecto.Multi.run(:cleanup_session, fn repo, %{validate: %{session: session}} ->
       repo.delete(session)
@@ -499,6 +529,12 @@ defmodule Tango.Auth do
   """
   @spec cleanup_expired_sessions() :: cleanup_result()
   def cleanup_expired_sessions do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_cleanup_expired_sessions()
+  end
+
+  defp unmanaged_cleanup_expired_sessions do
     expired_cutoff = session_cleanup_cutoff()
 
     {count, _} =
@@ -514,7 +550,7 @@ defmodule Tango.Auth do
   end
 
   defp get_valid_session(session_token) do
-    case repo().get_by(OAuthSession, session_token: session_token) do
+    case repo().get_by(OAuthSession, [session_token: session_token], @private_query) do
       nil ->
         {:error, :session_not_found}
 
@@ -528,12 +564,12 @@ defmodule Tango.Auth do
   end
 
   defp get_session_by_state(state, tenant_id) do
-    case repo().get_by(OAuthSession, state: state, tenant_id: tenant_id) do
+    case repo().get_by(OAuthSession, [state: state, tenant_id: tenant_id], @private_query) do
       nil ->
         {:error, :session_not_found}
 
       session ->
-        if session_expired?(session) do
+        if session.invalidated_at || session_expired?(session) do
           {:error, :session_expired}
         else
           {:ok, session}
@@ -742,10 +778,29 @@ defmodule Tango.Auth do
 
   defp extract_access_token(token), do: token
 
-  # Atomic version for transaction usage
-  defp create_connection_from_token_atomic(repo, provider_id, tenant_id, token_response) do
-    :ok = Tango.ConnectionLock.lock(repo, provider_id, tenant_id)
+  @doc "Fence a token response against session cancellation, expiry and binding changes."
+  def lock_exchanged_session(repo, session) do
+    :ok = Tango.ConnectionLock.lock(repo, session.provider_id, session.tenant_id)
 
+    fields =
+      ~w(attempt_uuid provider_id tenant_id expected_connection_id expected_subject completion_mode intent_reference completion_origin oauth_client_id redirect_uri exchanged_at expires_at)a
+
+    current =
+      repo.one(
+        from(s in OAuthSession,
+          where: s.id == ^session.id and is_nil(s.invalidated_at),
+          select: map(s, ^fields),
+          lock: "FOR UPDATE"
+        ),
+        @private_query
+      )
+
+    if current == Map.take(session, fields) and OAuthSession.valid?(session),
+      do: :ok,
+      else: {:error, :invalid_session}
+  end
+
+  defp create_connection_from_token_atomic(repo, provider_id, tenant_id, token_response) do
     # Revoke any existing active connections for this provider/tenant atomically
     {_count, _} =
       from(c in Connection,

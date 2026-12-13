@@ -1,5 +1,7 @@
 # Setup
 
+This checkout requires [V05 and its upgrade procedure](erasure.md) before serving traffic. Published 0.4.x instructions below describe earlier releases.
+
 ## Configuration
 
 ```elixir
@@ -137,5 +139,5 @@ prefix), and stamp the version marker EctoEvolver would have written, so
 `Tango.Migration.migrated_version/1` agrees with the physical schema:
 
 ```sql
-COMMENT ON TABLE "$SCHEMA$".tango_providers IS 'Tango version=4';
+COMMENT ON TABLE "$SCHEMA$".tango_providers IS 'Tango version=5';
 ```

@@ -1115,6 +1115,18 @@ defmodule Tango.ConnectionTest do
       # Recent expired and active connections should remain
       assert Repo.get(ConnectionSchema, recent_expired.id) != nil
     end
+
+    test "cleans a backlog larger than one batch across many routes" do
+      provider = Factory.create_github_provider("_cleanup_batches")
+
+      ids =
+        for i <- 1..501,
+            do: Factory.create_expired_connection(provider, "tenant_batch_#{i}").id
+
+      assert {:ok, cleaned_count} = Tango.Connection.cleanup_expired_connections()
+      assert cleaned_count >= 501
+      assert Repo.aggregate(from(c in ConnectionSchema, where: c.id in ^ids), :count) == 0
+    end
   end
 
   describe "get_connection_stats/1" do

@@ -432,6 +432,10 @@ end
 
 Both return `{:ok, deleted_count}`. Every few minutes keeps the candidate table small.
 
+With `config :tango, managed: true` these cleaners return `{:error, :managed_only}`.
+Managed deployments retire and erase through `Tango.Erasure` instead; see
+[managed credential retirement and erasure](erasure.md).
+
 ## Exact origin setup
 
 List every page origin that may host the connect button. Tango compares the

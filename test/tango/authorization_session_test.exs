@@ -36,12 +36,31 @@ defmodule Tango.AuthorizationSessionTest do
     %{provider: provider, tenant: Factory.tenant_id("authorization"), bypass: bypass}
   end
 
+  test "staged start reports a reserved attempt identity", ctx do
+    opts = [
+      attempt_uuid: Ecto.UUID.generate(),
+      redirect_uri: "https://api.example.test/callback",
+      completion_origin: "https://app.example.test",
+      intent_reference: "identity-test"
+    ]
+
+    assert {:ok, _} = Tango.create_authorization_session(ctx.provider.slug, ctx.tenant, opts)
+
+    assert {:error, :invalid_identity} =
+             Tango.create_authorization_session(ctx.provider.slug, ctx.tenant, opts)
+
+    assert Repo.aggregate(Tango.Schemas.OAuthSession, :count) == 1
+  end
+
   test "session scopes and parameters remain authoritative after provider changes", %{
     provider: provider,
     tenant: tenant
   } do
+    uuid = Ecto.UUID.generate()
+
     assert {:ok, session} =
              Tango.create_authorization_session(provider.slug, tenant,
+               attempt_uuid: uuid,
                scopes: ["records.read"],
                redirect_uri: "https://api.example.test/callback",
                completion_origin: "https://app.example.test",
@@ -49,6 +68,7 @@ defmodule Tango.AuthorizationSessionTest do
                auth_params: %{"prompt" => "consent"}
              )
 
+    assert session.attempt_uuid == uuid
     assert session.completion_mode == :connection
     assert session.scopes == ["records.read"]
     assert session.oauth_client_id == provider.config["client_id"]

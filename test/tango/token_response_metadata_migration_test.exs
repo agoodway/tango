@@ -41,6 +41,51 @@ defmodule Tango.TokenResponseMetadataMigrationTest do
     end
   end
 
+  defmodule Identities do
+    use Ecto.Migration
+    def up, do: Tango.Migration.up(version: 5, prefix: "tango_v04_roundtrip")
+    def down, do: Tango.Migration.down(version: 4, prefix: "tango_v04_roundtrip")
+  end
+
+  test "empty V05 rolls back to revised V04 and reapplies" do
+    migrate(:up, @bootstrap_version, Bootstrap)
+    migrate(:up, @upgrade_version, Upgrade)
+    migrate(:up, @upgrade_version + 1, Identities)
+    migrate(:down, @upgrade_version + 1, Identities)
+    assert migrated_version() == 4
+    refute column?("tango_connections", "grant_uuid")
+    migrate(:up, @upgrade_version + 1, Identities)
+    assert migrated_version() == 5
+  end
+
+  test "V05 refuses an incomplete V04 despite its marker" do
+    migrate(:up, @bootstrap_version, Bootstrap)
+    migrate(:up, @upgrade_version, Upgrade)
+
+    Repo.query!(
+      ~s|ALTER TABLE "#{@prefix}".tango_authorizations DROP CONSTRAINT tango_authorizations_provider_data_check|
+    )
+
+    assert_raise Postgrex.Error, ~r/Revised Tango V04 required/, fn ->
+      migrate(:up, @upgrade_version + 1, Identities)
+    end
+  end
+
+  test "V05 preserves legacy attempts, registers identities and refuses destructive rollback" do
+    migrate(:up, @bootstrap_version, Bootstrap)
+    migrate(:up, @upgrade_version, Upgrade)
+    id = insert_candidate(insert_provider())
+    migrate(:up, @upgrade_version + 1, Identities)
+    assert migrated_version() == 5
+    session = Repo.get!(OAuthSession, candidate_value(id, "oauth_session_id"), prefix: @prefix)
+    assert session.attempt_uuid && session.legacy_identity
+    assert %{rows: [[2]]} = Repo.query!(~s|SELECT count(*) FROM "#{@prefix}".tango_issuances|)
+
+    assert_raise Postgrex.Error, ~r/Cannot discard Tango issuance history/, fn ->
+      migrate(:down, @upgrade_version + 1, Identities)
+    end
+  end
+
   test "V03 -> V04 -> V03 -> V04 roundtrip preserves rows and adds only V04 objects" do
     migrate(:up, @bootstrap_version, Bootstrap)
     assert migrated_version() == 3
@@ -296,7 +341,12 @@ defmodule Tango.TokenResponseMetadataMigrationTest do
   defp assert_completion_mode_defaults(candidate_id) do
     session_id = candidate_value(candidate_id, "oauth_session_id")
     assert Repo.get!(Authorization, candidate_id, prefix: @prefix).completion_mode == :connection
-    assert Repo.get!(OAuthSession, session_id, prefix: @prefix).completion_mode == :connection
+
+    assert Repo.one!(
+             from(s in OAuthSession, where: s.id == ^session_id, select: s.completion_mode),
+             prefix: @prefix
+           ) == :connection
+
     assert candidate_value(candidate_id, "completion_mode") == "connection"
 
     for table <- ["tango_oauth_sessions", "tango_authorizations"] do

@@ -22,10 +22,10 @@ defmodule Tango.AuthorizationSchemaTest do
     def down, do: Tango.Migration.down(version: 2, prefix: "tango_v03_authorization_test")
   end
 
-  defmodule UpgradeV4 do
+  defmodule UpgradeV5 do
     use Ecto.Migration
 
-    def up, do: Tango.Migration.up(version: 4, prefix: "tango_v03_authorization_test")
+    def up, do: Tango.Migration.up(version: 5, prefix: "tango_v03_authorization_test")
     def down, do: Tango.Migration.down(version: 3, prefix: "tango_v03_authorization_test")
   end
 
@@ -44,7 +44,7 @@ defmodule Tango.AuthorizationSchemaTest do
     migrate_v03()
 
     assert :ok =
-             Migrator.up(Repo, 20_991_026_130_000, UpgradeV4, log: false, migration_lock: false)
+             Migrator.up(Repo, 20_991_026_130_000, UpgradeV5, log: false, migration_lock: false)
 
     provider = insert_provider()
     session = insert_session(provider)
@@ -113,7 +113,7 @@ defmodule Tango.AuthorizationSchemaTest do
     migrate_v03()
 
     assert :ok =
-             Migrator.up(Repo, 20_991_026_130_000, UpgradeV4, log: false, migration_lock: false)
+             Migrator.up(Repo, 20_991_026_130_000, UpgradeV5, log: false, migration_lock: false)
 
     provider = insert_provider()
     session = insert_session(provider)
@@ -125,10 +125,7 @@ defmodule Tango.AuthorizationSchemaTest do
              :connection
 
     consume_session =
-      provider
-      |> insert_session()
-      |> OAuthSession.changeset(%{completion_mode: :consume})
-      |> Repo.update!()
+      insert_session(provider, :consume)
 
     consume = insert_authorization(provider, consume_session, %{completion_mode: :consume})
 
@@ -154,20 +151,21 @@ defmodule Tango.AuthorizationSchemaTest do
       |> Repo.insert!()
 
     assert {:error, invalid_session} =
-             session
-             |> OAuthSession.changeset(%{
-               completion_mode: :consume,
-               expected_connection_id: connection.id
-             })
-             |> Repo.update()
+             provider
+             |> session_changeset(:consume)
+             |> Ecto.Changeset.put_change(:expected_connection_id, connection.id)
+             |> Repo.insert()
 
     assert invalid_session.errors[:completion_mode]
 
     for field <- [:expected_connection_id, :verified_connection_id] do
       assert {:error, invalid_candidate} =
-               consume
-               |> Authorization.changeset(%{field => connection.id})
-               |> Repo.update()
+               provider
+               |> authorization_changeset(insert_session(provider, :consume), %{
+                 field => connection.id,
+                 :completion_mode => :consume
+               })
+               |> Repo.insert()
 
       assert invalid_candidate.errors[:completion_mode]
     end
@@ -234,17 +232,21 @@ defmodule Tango.AuthorizationSchemaTest do
     |> Repo.insert!()
   end
 
-  defp insert_session(provider) do
+  defp insert_session(provider, mode \\ :connection) do
+    session_changeset(provider, mode) |> Repo.insert!()
+  end
+
+  defp session_changeset(provider, mode) do
     %OAuthSession{}
     |> Ecto.put_meta(prefix: @prefix)
     |> OAuthSession.changeset(%{
       provider_id: provider.id,
       tenant_id: "tenant-authorization",
+      completion_mode: mode,
       session_token: random_token(),
       state: random_token(),
       expires_at: DateTime.add(DateTime.utc_now(), 600, :second)
     })
-    |> Repo.insert!()
   end
 
   defp insert_authorization(provider, session, attrs) do
