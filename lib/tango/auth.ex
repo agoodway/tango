@@ -60,7 +60,7 @@ defmodule Tango.Auth do
            :ok <- Tango.Validation.validate_tenant_id(tenant_id),
            {:ok, provider} <- Tango.Provider.get_provider(provider_name),
            {:ok, oauth_config} <- Tango.Provider.get_oauth_client(provider),
-           :ok <- Tango.ConnectionLock.lock(repo, provider.id, tenant_id),
+           :ok <- lock_expected_route(repo, provider.id, tenant_id, opts),
            {:ok, uuid} <- Tango.Erasure.identity(opts, :attempt_uuid),
            {:ok, validated_opts} <-
              validate_session_options(repo, provider, tenant_id, opts, mode) do
@@ -97,6 +97,16 @@ defmodule Tango.Auth do
       {:error, _failed_operation, reason, _changes} ->
         {:error, reason}
     end
+  end
+
+  # A session bound to an existing grant creates a dependency that erasure and
+  # expired cleanup must see. Managed hosts may also rely on a generation lock
+  # freezing their attempt inventory. Other unmanaged starts skip the lock, which
+  # refreshes hold across provider calls.
+  defp lock_expected_route(repo, provider_id, tenant_id, opts) do
+    if Tango.Erasure.managed?() or (is_list(opts) and not is_nil(opts[:expected_connection_id])),
+      do: Tango.ConnectionLock.lock(repo, provider_id, tenant_id),
+      else: :ok
   end
 
   defp validate_session_options(_repo, _provider, _tenant_id, opts, :legacy) do
@@ -278,14 +288,14 @@ defmodule Tango.Auth do
   """
   @spec authorization_url(OAuthSession.t()) :: auth_url_result()
   def authorization_url(%OAuthSession{} = session) do
-    with false <- OAuthSession.expired?(session),
+    with true <- OAuthSession.valid?(session),
          redirect_uri when is_binary(redirect_uri) <- session.redirect_uri,
          {:ok, provider} <- Tango.Provider.get_provider_by_id(session.provider_id),
          {:ok, oauth_config} <- Tango.Provider.get_oauth_client(provider),
          :ok <- Tango.Validation.validate_redirect_uri(redirect_uri) do
       build_auth_url(oauth_config, provider, session, redirect_uri, session.scopes)
     else
-      true -> {:error, :session_expired}
+      false -> {:error, :session_expired}
       nil -> {:error, :invalid_redirect_uri}
       error -> error
     end

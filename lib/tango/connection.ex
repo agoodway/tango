@@ -1063,9 +1063,24 @@ defmodule Tango.Connection do
       else: unmanaged_cleanup_expired_connections()
   end
 
-  defp unmanaged_cleanup_expired_connections do
-    cleanup_cutoff = cleanup_cutoff_date()
+  # Each batch locks at most @cleanup_batch_size routes in its own transaction,
+  # so a large backlog cannot exhaust the shared lock table. The id cursor
+  # guarantees progress even when selected rows cannot be deleted. Run cleanup
+  # outside a host transaction, or the advisory locks accumulate across batches.
+  @cleanup_batch_size 500
 
+  defp unmanaged_cleanup_expired_connections,
+    do: cleanup_expired_batches(cleanup_cutoff_date(), 0, 0)
+
+  defp cleanup_expired_batches(cleanup_cutoff, after_id, total) do
+    case cleanup_expired_batch(cleanup_cutoff, after_id) do
+      {:ok, {count, nil}} -> {:ok, total + count}
+      {:ok, {count, last_id}} -> cleanup_expired_batches(cleanup_cutoff, last_id, total + count)
+      error -> error
+    end
+  end
+
+  defp cleanup_expired_batch(cleanup_cutoff, after_id) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:cleanup, fn repo, _changes ->
       eligible =
@@ -1073,6 +1088,7 @@ defmodule Tango.Connection do
           as: :expired,
           where: c.status == :expired,
           where: c.updated_at < ^cleanup_cutoff,
+          where: c.id > ^after_id,
           where:
             not exists(
               from(s in Tango.Schemas.OAuthSession,
@@ -1089,13 +1105,21 @@ defmodule Tango.Connection do
             )
         )
 
-      rows = repo.all(from(c in eligible, select: {c.id, {c.provider_id, c.tenant_id}}))
+      rows =
+        repo.all(
+          from(c in eligible,
+            order_by: c.id,
+            limit: ^@cleanup_batch_size,
+            select: {c.id, {c.provider_id, c.tenant_id}}
+          )
+        )
+
       {ids, keys} = Enum.unzip(rows)
       :ok = Tango.ConnectionLock.lock_ordered(repo, keys)
       {count, _} = repo.delete_all(from(c in eligible, where: c.id in ^ids))
-      {:ok, count}
+      {:ok, {count, next_cleanup_cursor(ids)}}
     end)
-    |> Ecto.Multi.run(:audit_log, fn repo, %{cleanup: count} ->
+    |> Ecto.Multi.run(:audit_log, fn repo, %{cleanup: {count, _cursor}} ->
       if count > 0 do
         AuditLog.log_system_event(:expired_connections_cleanup, true, %{
           cleaned_count: count,
@@ -1108,10 +1132,13 @@ defmodule Tango.Connection do
     end)
     |> repo().transaction()
     |> case do
-      {:ok, %{cleanup: count}} -> {:ok, count}
+      {:ok, %{cleanup: result}} -> {:ok, result}
       {:error, _op, reason, _changes} -> {:error, reason}
     end
   end
+
+  defp next_cleanup_cursor(ids) when length(ids) == @cleanup_batch_size, do: List.last(ids)
+  defp next_cleanup_cursor(_ids), do: nil
 
   @doc """
   Gets connection statistics for a tenant.

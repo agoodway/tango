@@ -8,14 +8,12 @@ defmodule Tango.Erasure do
   alias Tango.Schemas.{AuditLog, Authorization, Connection, OAuthSession, Provider}
 
   @prefix Connection.__schema__(:prefix) || "public"
-  @opts [prefix: @prefix, log: false]
+  @opts [prefix: @prefix, log: false, telemetry_event: nil]
   @doc "Whether unmanaged lifecycle writers are disabled."
   def managed?, do: Application.get_env(:tango, :managed, false)
 
   @doc "Return a canonical caller UUID or generate a new issuance UUID."
-  def identity(opts, _) when not is_list(opts), do: {:error, :invalid_oauth_options}
-
-  def identity(opts, key) do
+  def identity(opts, key) when is_list(opts) do
     case Keyword.fetch(opts, key) do
       :error ->
         {:ok, Ecto.UUID.generate()}
@@ -26,7 +24,11 @@ defmodule Tango.Erasure do
           _ -> {:error, :invalid_identity}
         end
     end
+  rescue
+    FunctionClauseError -> {:error, :invalid_oauth_options}
   end
+
+  def identity(_opts, _key), do: {:error, :invalid_oauth_options}
 
   @doc "Bind an issuance UUID and map registry conflicts to a changeset error."
   def assign(changeset, key, uuid) do
@@ -61,14 +63,21 @@ defmodule Tango.Erasure do
     end
   end
 
+  # Rows written through Tango.Connection may predate tenant format validation,
+  # so accept any non-empty tenant that cannot collide in the lock namespace.
   defp route?({id, tenant}),
-    do: positive?(id) and is_binary(tenant) and Tango.Validation.validate_tenant_id(tenant) == :ok
+    do:
+      positive?(id) and is_binary(tenant) and tenant != "" and not String.contains?(tenant, <<0>>)
 
   defp route?(_), do: false
   defp positive?(id), do: is_integer(id) and id > 0 and id <= 9_223_372_036_854_775_807
 
   @doc "Read one keyset page. Specify kind: :grant or :attempt, optional after_id and limit (1..500)."
   def inventory(repo, opts) do
+    if Keyword.keyword?(opts), do: inventory_page(repo, opts), else: {:error, :invalid_page}
+  end
+
+  defp inventory_page(repo, opts) do
     guarded(fn ->
       cursor = Keyword.get(opts, :after_id, 0)
       limit = Keyword.get(opts, :limit, 500)
@@ -200,14 +209,17 @@ defmodule Tango.Erasure do
     )
   end
 
+  # Lock the tenant-scoped row before probing references, so a forged target
+  # cannot learn whether another tenant's numeric ID has pending attempts.
   defp locked(repo, %{kind: :grant} = t, action) do
-    if action in [:lock, :erase] and dependencies?(repo, t.id) do
-      {:error, :dependent_attempts}
-    else
-      case repo.one(from(c in exact(t), select: c.status, lock: "FOR UPDATE"), @opts) do
-        nil -> missing(repo, t, action)
-        status -> {:ok, status}
-      end
+    case repo.one(from(c in exact(t), select: c.status, lock: "FOR UPDATE"), @opts) do
+      nil ->
+        missing(repo, t, action)
+
+      status ->
+        if action in [:lock, :erase] and dependencies?(repo, t.id),
+          do: {:error, :dependent_attempts},
+          else: {:ok, status}
     end
   end
 
@@ -276,14 +288,15 @@ defmodule Tango.Erasure do
 
   defp missing(_, _, _), do: {:error, :mismatch}
 
-  defp dependencies?(repo, id) do
-    repo.exists?(from(s in OAuthSession, where: s.expected_connection_id == ^id), @opts) or
-      repo.exists?(
-        from(a in Authorization,
-          where: a.expected_connection_id == ^id or a.verified_connection_id == ^id
-        ),
-        @opts
+  defp dependencies?(repo, id), do: any?(repo, nil, dependency_queries(id))
+
+  defp dependency_queries(id) do
+    [
+      from(s in OAuthSession, where: s.expected_connection_id == ^id),
+      from(a in Authorization,
+        where: a.expected_connection_id == ^id or a.verified_connection_id == ^id
       )
+    ]
   end
 
   defp apply_action(_, _, _, :lock), do: {:ok, :locked}
@@ -404,29 +417,44 @@ defmodule Tango.Erasure do
     end)
   end
 
+  # The binding digest covers the tenant. Until it matches, probe occupancy only
+  # within the caller's tenant so a forged target learns nothing about others.
   defp absent(repo, t) do
     binding = repo.one(from(i in issuance(t), select: i.erased_binding), @opts)
+    proven = binding == digest(t)
 
     cond do
-      occupied?(repo, t) -> {:error, :occupied}
-      binding != digest(t) -> {:error, :unproven}
+      occupied?(repo, t, if(proven, do: nil, else: t.tenant_id)) -> {:error, :occupied}
+      not proven -> {:error, :unproven}
       true -> :ok
     end
   end
 
-  defp occupied?(repo, %{kind: :grant} = t) do
-    repo.exists?(from(c in Connection, where: c.grant_uuid == ^t.grant_uuid), @opts) or
-      repo.exists?(from(c in Connection, where: c.id == ^t.id), @opts) or
-      dependencies?(repo, t.id)
+  defp occupied?(repo, %{kind: :grant} = t, tenant) do
+    any?(repo, tenant, [
+      from(c in Connection, where: c.grant_uuid == ^t.grant_uuid),
+      from(c in Connection, where: c.id == ^t.id)
+      | dependency_queries(t.id)
+    ])
   end
 
-  defp occupied?(repo, t) do
-    repo.exists?(from(s in OAuthSession, where: s.attempt_uuid == ^t.attempt_uuid), @opts) or
-      repo.exists?(from(s in OAuthSession, where: s.id == ^t.id), @opts) or
-      repo.exists?(from(a in Authorization, where: a.oauth_session_id == ^t.id), @opts) or
-      (not is_nil(t.candidate_id) and
-         repo.exists?(from(a in Authorization, where: a.id == ^t.candidate_id), @opts))
+  defp occupied?(repo, t, tenant) do
+    candidate =
+      if t.candidate_id, do: [from(a in Authorization, where: a.id == ^t.candidate_id)], else: []
+
+    any?(repo, tenant, [
+      from(s in OAuthSession, where: s.attempt_uuid == ^t.attempt_uuid),
+      from(s in OAuthSession, where: s.id == ^t.id),
+      from(a in Authorization, where: a.oauth_session_id == ^t.id)
+      | candidate
+    ])
   end
+
+  defp any?(repo, tenant, queries),
+    do: Enum.any?(queries, &repo.exists?(scope(&1, tenant), @opts))
+
+  defp scope(query, nil), do: query
+  defp scope(query, tenant), do: where(query, [r], r.tenant_id == ^tenant)
 
   defp guarded(fun) do
     fun.()

@@ -493,7 +493,7 @@ defmodule Tango.Authorization do
         })
         |> Ecto.Changeset.put_change(
           :refresh_inherited,
-          is_nil(candidate.refresh_token) and not is_nil(refresh_token)
+          not is_nil(refresh_token) and refresh_token != candidate.refresh_token
         )
         |> Tango.Erasure.assign(:grant_uuid, uuid)
       )
@@ -651,6 +651,7 @@ defmodule Tango.Authorization do
 
     with :ok <- validate_claimable_session(session, redirect_uri),
          :ok <- validate_session_client(session),
+         :ok <- validate_staging_generation(session),
          {:ok, claimed} <- mark_session_exchanged(session) do
       claimed
     else
@@ -716,9 +717,14 @@ defmodule Tango.Authorization do
   end
 
   # Audit persistence is best-effort so a logging failure never blocks staging.
+  # The success audit runs inside the candidate transaction, so a savepoint and
+  # rescue keep a database-level audit failure from rolling back the candidate.
   defp audit_staged_exchange(session, result) do
-    session |> AuditLog.log_staged_exchange(result) |> repo().insert()
+    opts = if repo().in_transaction?(), do: [mode: :savepoint], else: []
+    session |> AuditLog.log_staged_exchange(result) |> repo().insert(opts)
     :ok
+  rescue
+    _error in [Postgrex.Error, Ecto.ConstraintError] -> :ok
   end
 
   defp insert_candidate(session, token_response) do
@@ -1048,21 +1054,24 @@ defmodule Tango.Authorization do
   end
 
   defp consume_open_candidate(hash, tenant_id) do
-    case lock_candidate(hash, tenant_id) do
-      {:ok, %Authorization{consumed_at: nil} = candidate, _} ->
-        candidate
-        |> Authorization.changeset(%{
-          consumed_at: DateTime.utc_now() |> DateTime.truncate(:second),
-          access_token: nil,
-          refresh_token: nil,
-          provider_data: %{}
-        })
-        |> repo().update()
-
-      _ ->
-        :ok
+    with {:ok, routing} <- load_candidate_routing(hash, tenant_id),
+         :ok <- Tango.ConnectionLock.lock(repo(), routing.provider_id, tenant_id) do
+      candidate_query(hash, tenant_id) |> repo().one(@private_query) |> scrub_open_candidate()
     end
   end
+
+  defp scrub_open_candidate(%Authorization{consumed_at: nil} = candidate) do
+    candidate
+    |> Authorization.changeset(%{
+      consumed_at: DateTime.utc_now() |> DateTime.truncate(:second),
+      access_token: nil,
+      refresh_token: nil,
+      provider_data: %{}
+    })
+    |> repo().update()
+  end
+
+  defp scrub_open_candidate(_candidate), do: :ok
 
   defp completion_summary(candidate, provider_slug) do
     %{

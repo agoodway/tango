@@ -198,6 +198,18 @@ defmodule Tango.ErasureTest do
     assert :ok = Erasure.verify_absent(Repo, ctx.tenant, t)
   end
 
+  test "a forged target cannot probe another tenant's numeric IDs", ctx do
+    other_tenant = Factory.tenant_id()
+    other = Factory.create_connection(ctx.provider, other_tenant)
+    Factory.create_oauth_session(ctx.provider, other_tenant, %{expected_connection_id: other.id})
+    forged = %{target(:grant, ctx.grant.id) | id: other.id, grant_uuid: Ecto.UUID.generate()}
+
+    assert {:error, :step, :unproven, _} = execute(:multi_erase, forged)
+    assert {:error, :step, :mismatch, _} = execute(:multi_lock, forged)
+    assert {:error, :unproven} = Erasure.verify_absent(Repo, ctx.tenant, forged)
+    assert Repo.reload!(other).status == :active
+  end
+
   test "unexpected disappearance and wrong stores cannot verify", ctx do
     t = target(:grant, ctx.grant.id)
     Repo.delete!(ctx.grant)

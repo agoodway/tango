@@ -139,5 +139,5 @@ prefix), and stamp the version marker EctoEvolver would have written, so
 `Tango.Migration.migrated_version/1` agrees with the physical schema:
 
 ```sql
-COMMENT ON TABLE "$SCHEMA$".tango_providers IS 'Tango version=4';
+COMMENT ON TABLE "$SCHEMA$".tango_providers IS 'Tango version=5';
 ```
