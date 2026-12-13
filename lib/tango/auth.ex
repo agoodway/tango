@@ -13,6 +13,8 @@ defmodule Tango.Auth do
 
   alias Tango.Schemas.{AuditLog, Connection, OAuthSession}
 
+  @private_query [log: false, telemetry_event: nil]
+
   @type session_result :: {:ok, %OAuthSession{}} | {:error, atom()}
   @type connection_result :: {:ok, %Connection{}} | {:error, atom()}
   @type auth_url_result :: {:ok, String.t()} | {:error, atom()}
@@ -77,8 +79,8 @@ defmodule Tango.Auth do
       end
     end)
     |> Ecto.Multi.run(:create_session, fn repo, %{validate: %{changeset: changeset}} ->
-      case repo.insert(changeset, log: false) do
-        {:error, _} -> {:error, :invalid_session}
+      case repo.insert(changeset, @private_query) do
+        {:error, changeset} -> Tango.Erasure.issuance_error(changeset, :invalid_session)
         result -> result
       end
     end)
@@ -458,8 +460,9 @@ defmodule Tango.Auth do
                                                  token_response: token_response
                                                }
                                              } ->
-      # Atomic connection creation with revocation
-      create_connection_from_token_atomic(repo, provider.id, session.tenant_id, token_response)
+      with :ok <- lock_exchanged_session(repo, session) do
+        create_connection_from_token_atomic(repo, provider.id, session.tenant_id, token_response)
+      end
     end)
     |> Ecto.Multi.run(:cleanup_session, fn repo, %{validate: %{session: session}} ->
       repo.delete(session)
@@ -537,7 +540,7 @@ defmodule Tango.Auth do
   end
 
   defp get_valid_session(session_token) do
-    case repo().get_by(OAuthSession, session_token: session_token) do
+    case repo().get_by(OAuthSession, [session_token: session_token], @private_query) do
       nil ->
         {:error, :session_not_found}
 
@@ -551,7 +554,7 @@ defmodule Tango.Auth do
   end
 
   defp get_session_by_state(state, tenant_id) do
-    case repo().get_by(OAuthSession, state: state, tenant_id: tenant_id) do
+    case repo().get_by(OAuthSession, [state: state, tenant_id: tenant_id], @private_query) do
       nil ->
         {:error, :session_not_found}
 
@@ -765,10 +768,29 @@ defmodule Tango.Auth do
 
   defp extract_access_token(token), do: token
 
-  # Atomic version for transaction usage
-  defp create_connection_from_token_atomic(repo, provider_id, tenant_id, token_response) do
-    :ok = Tango.ConnectionLock.lock(repo, provider_id, tenant_id)
+  @doc "Fence a token response against session cancellation, expiry and binding changes."
+  def lock_exchanged_session(repo, session) do
+    :ok = Tango.ConnectionLock.lock(repo, session.provider_id, session.tenant_id)
 
+    fields =
+      ~w(attempt_uuid provider_id tenant_id expected_connection_id expected_subject completion_mode intent_reference completion_origin oauth_client_id redirect_uri exchanged_at expires_at)a
+
+    current =
+      repo.one(
+        from(s in OAuthSession,
+          where: s.id == ^session.id and is_nil(s.invalidated_at),
+          select: map(s, ^fields),
+          lock: "FOR UPDATE"
+        ),
+        @private_query
+      )
+
+    if current == Map.take(session, fields) and OAuthSession.valid?(session),
+      do: :ok,
+      else: {:error, :invalid_session}
+  end
+
+  defp create_connection_from_token_atomic(repo, provider_id, tenant_id, token_response) do
     # Revoke any existing active connections for this provider/tenant atomically
     {_count, _} =
       from(c in Connection,

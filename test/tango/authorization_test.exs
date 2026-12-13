@@ -122,6 +122,78 @@ defmodule Tango.AuthorizationTest do
     %{bypass: bypass, provider: provider, tenant: Factory.tenant_id("authorization")}
   end
 
+  test "session creation and staging keep state and PKCE material out of SQL telemetry", ctx do
+    handler = make_ref()
+    parent = self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:tango, :test_repo, :query],
+        fn _, _, metadata, _ ->
+          if self() == parent, do: send(parent, {:query_data, :erlang.term_to_binary(metadata)})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    session = authorization_session(ctx)
+    stage(ctx, session)
+    assert_received {:query_data, first}
+    assert_session_private(first, session)
+    check_session_events(session)
+  end
+
+  defp check_session_events(session) do
+    receive do
+      {:query_data, data} ->
+        assert_session_private(data, session)
+        check_session_events(session)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp assert_session_private(data, session) do
+    for secret <- [session.state, session.session_token, session.code_verifier] do
+      assert :binary.match(data, secret) == :nomatch
+    end
+  end
+
+  test "pre-stage inventory cannot cancel or delete a later candidate", ctx do
+    session = authorization_session(ctx)
+    opts = [kind: :attempt, after_id: session.id - 1, limit: 1]
+    {:ok, [stale]} = Tango.Erasure.inventory(Repo, opts)
+    refute stale.candidate_id
+    completion = stage(ctx, session)
+    candidate = candidate_for_handle(completion.completion_handle)
+
+    assert {:error, :close, :mismatch, _} =
+             Ecto.Multi.new()
+             |> Tango.Erasure.multi_invalidate(:close, ctx.tenant, stale)
+             |> Repo.transaction()
+
+    refute Repo.reload!(session).invalidated_at
+    {:ok, [current]} = Tango.Erasure.inventory(Repo, opts)
+
+    assert {:ok, _} =
+             Ecto.Multi.new()
+             |> Tango.Erasure.multi_invalidate(:close, ctx.tenant, current)
+             |> Repo.transaction()
+
+    assert {:error, :erase, :mismatch, _} =
+             Ecto.Multi.new()
+             |> Tango.Erasure.multi_erase(:erase, ctx.tenant, stale)
+             |> Repo.transaction()
+
+    assert Repo.reload!(candidate).id == current.candidate_id
+
+    assert {:ok, _} =
+             Ecto.Multi.new()
+             |> Tango.Erasure.multi_erase(:erase, ctx.tenant, current)
+             |> Repo.transaction()
+  end
+
   test "invalidation during token exchange fences the late insert", ctx do
     session = authorization_session(ctx)
     state = encoded_state(session)

@@ -29,10 +29,21 @@ defmodule Tango.AuthorizationFinalizeTest do
   end
 
   test "managed replacement requires fresh material or stores nil without inheritance", ctx do
+    assert_managed_replacement(ctx, managed: true)
+  end
+
+  test "deployment requires candidate refresh even if the caller opts out", ctx do
+    Application.put_env(:tango, :managed, true)
+    on_exit(fn -> Application.delete_env(:tango, :managed) end)
+    assert_managed_replacement(ctx, [])
+    assert_managed_replacement(%{ctx | tenant: Factory.tenant_id()}, managed: false)
+  end
+
+  defp assert_managed_replacement(ctx, mode) do
     existing = connection(ctx)
     {handle, candidate} = candidate(ctx, existing: existing, refresh_token: nil)
     uuid = Ecto.UUID.generate()
-    opts = finalize_opts(ctx, candidate, existing.id) ++ [managed: true, grant_uuid: uuid]
+    opts = finalize_opts(ctx, candidate, existing.id) ++ mode ++ [grant_uuid: uuid]
 
     finalize = fn options ->
       Tango.multi_finalize_authorization(Ecto.Multi.new(), :grant, handle, ctx.tenant, options)
@@ -50,6 +61,28 @@ defmodule Tango.AuthorizationFinalizeTest do
     refute successor.refresh_token
     assert successor.id != existing.id
     assert Repo.reload!(existing).status == :revoked
+  end
+
+  test "reused grant UUID rolls back replacement and leaves the handle usable", ctx do
+    existing = connection(ctx)
+    {handle, candidate} = candidate(ctx, existing: existing)
+    opts = finalize_opts(ctx, candidate, existing.id)
+
+    finalize = fn uuid ->
+      Tango.multi_finalize_authorization(
+        Ecto.Multi.new(),
+        :grant,
+        handle,
+        ctx.tenant,
+        Keyword.put(opts, :grant_uuid, uuid)
+      )
+      |> Repo.transaction()
+    end
+
+    assert {:error, :grant, :invalid_identity, _} = finalize.(existing.grant_uuid)
+    assert Repo.reload!(existing).status == :active
+    refute Repo.reload!(candidate).consumed_at
+    assert {:ok, _} = finalize.(Ecto.UUID.generate())
   end
 
   test "consumer rollback restores the active generation and leaves the handle usable", ctx do

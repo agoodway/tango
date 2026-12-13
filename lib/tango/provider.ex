@@ -146,9 +146,11 @@ defmodule Tango.Provider do
     |> Ecto.Multi.run(:provider, fn repo, _changes ->
       changeset = Provider.changeset(provider, attrs)
 
-      if Tango.Erasure.managed?() and Ecto.Changeset.changed?(changeset, :slug),
-        do: {:error, :managed_only},
-        else: RedactedParams.update(repo, changeset)
+      if Tango.Erasure.managed?() and
+           (Ecto.Changeset.changed?(changeset, :slug) or
+              Ecto.Changeset.get_change(changeset, :active) == false),
+         do: {:error, :managed_only},
+         else: RedactedParams.update(repo, changeset)
     end)
     |> Ecto.Multi.run(:audit_log, fn repo, %{provider: updated_provider} ->
       if updated_provider.config != old_config do

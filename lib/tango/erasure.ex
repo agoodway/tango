@@ -35,6 +35,13 @@ defmodule Tango.Erasure do
     |> Ecto.Changeset.unique_constraint(key, name: :tango_issuances_kind_identity_uuid_key)
   end
 
+  @doc "Return a bounded identity conflict without exposing a credential changeset."
+  def issuance_error(%Ecto.Changeset{errors: errors}, fallback) do
+    if Keyword.has_key?(errors, :attempt_uuid) or Keyword.has_key?(errors, :grant_uuid),
+      do: {:error, :invalid_identity},
+      else: {:error, fallback}
+  end
+
   defp configured(repo) do
     if repo == Application.get_env(:tango, :repo) and is_atom(repo) and not is_nil(repo) and
          repo.get_dynamic_repo() == repo and
@@ -379,7 +386,9 @@ defmodule Tango.Erasure do
 
     :crypto.hash(
       :sha256,
-      :erlang.term_to_binary({@prefix, t.provider_id, t.provider_slug, t.tenant_id, attempt})
+      :erlang.term_to_binary({@prefix, t.provider_id, t.provider_slug, t.tenant_id, attempt},
+        minor_version: 2
+      )
     )
   end
 

@@ -67,15 +67,39 @@ defmodule Tango.ErasureTest do
     assert {:error, :step, :occupied, _} =
              execute(:multi_erase, %{t | grant_uuid: next.grant_uuid})
 
+    evidence =
+      from(i in "tango_issuances",
+        where: i.kind == "grant" and i.row_id == ^t.id,
+        select: i.erased_binding
+      )
+
+    audit =
+      from(a in Tango.Schemas.AuditLog,
+        where: a.provider_id == ^t.provider_id and a.event_type == :credential_erased
+      )
+
     assert {:error, :host, :veto, _} =
              Multi.new()
              |> Erasure.multi_erase(:erase, ctx.tenant, t)
-             |> Multi.error(:host, :veto)
+             |> Multi.run(:host, fn repo, %{erase: %{grants: 1}} ->
+               refute repo.exists?(from(c in Connection, where: c.id == ^t.id))
+               assert repo.exists?(audit)
+               assert repo.one!(evidence)
+               {:error, :veto}
+             end)
              |> Repo.transaction()
 
+    refute Repo.exists?(audit)
+    refute Repo.one!(evidence)
+    assert Repo.exists?(from(c in Connection, where: c.id == ^t.id))
     assert {:error, :occupied} = Erasure.verify_absent(Repo, ctx.tenant, t)
     assert {:ok, %{step: %{grants: 1}}} = execute(:multi_erase, t)
     assert :ok = Erasure.verify_absent(Repo, ctx.tenant, t)
+    binding = {t.prefix, t.provider_id, t.provider_slug, t.tenant_id, nil}
+
+    assert Repo.one!(evidence) ==
+             :crypto.hash(:sha256, :erlang.term_to_binary(binding, minor_version: 2))
+
     assert {:ok, %{step: :already_absent}} = execute(:multi_erase, t)
     assert {:error, :unproven} = Erasure.verify_absent(Repo, "other", %{t | tenant_id: "other"})
     assert Repo.get!(Connection, next.id) == next
@@ -136,6 +160,12 @@ defmodule Tango.ErasureTest do
     assert {:error, :managed_only} = Tango.revoke_connection(ctx.grant.id, ctx.tenant)
     assert {:error, :managed_only} = Tango.Connection.revoke_tenant_connections(ctx.tenant)
     assert {:error, :managed_only} = Tango.Provider.delete_provider(ctx.provider)
+
+    for attrs <- [%{active: false}, %{"active" => "false"}] do
+      assert {:error, :managed_only} = Tango.update_provider(ctx.provider, attrs)
+    end
+
+    assert Repo.reload!(ctx.provider).active
 
     assert {:error, :managed_only} =
              Tango.Provider.update_provider(ctx.provider, %{slug: "changed"})

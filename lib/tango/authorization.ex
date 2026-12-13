@@ -13,6 +13,7 @@ defmodule Tango.Authorization do
     Provider
   }
 
+  @private_query [log: false, telemetry_event: nil]
   @candidate_lifetime_seconds 10 * 60
   @maximum_claims_bytes 4 * 1024
   @reserved_claim_keys ~w(
@@ -66,7 +67,11 @@ defmodule Tango.Authorization do
          when is_binary(tenant_id) and is_binary(original_state) <-
            Tango.Auth.decode_state_safely(encoded_state),
          %OAuthSession{} = session <-
-           repo().get_by(OAuthSession, state: original_state, tenant_id: tenant_id),
+           repo().get_by(
+             OAuthSession,
+             [state: original_state, tenant_id: tenant_id],
+             @private_query
+           ),
          true <- is_nil(session.invalidated_at),
          true <- Tango.Auth.staged_session?(session),
          true <- is_binary(session.redirect_uri) and is_binary(session.intent_reference),
@@ -522,7 +527,9 @@ defmodule Tango.Authorization do
   end
 
   defp normalize_finalize_write({:ok, value}), do: {:ok, value}
-  defp normalize_finalize_write({:error, _changeset}), do: {:error, :invalid_completion}
+
+  defp normalize_finalize_write({:error, changeset}),
+    do: Tango.Erasure.issuance_error(changeset, :invalid_completion)
 
   defp finalized_token_type(token_type) when token_type in ["token", :token], do: :token
   defp finalized_token_type(_token_type), do: :bearer
@@ -630,7 +637,7 @@ defmodule Tango.Authorization do
         select: {s.id, s.provider_id}
       )
 
-    {id, provider_id} = repo().one(route, log: false) || repo().rollback(:invalid_session)
+    {id, provider_id} = repo().one(route, @private_query) || repo().rollback(:invalid_session)
     Tango.ConnectionLock.lock(repo(), provider_id, tenant_id)
 
     session =
@@ -640,7 +647,7 @@ defmodule Tango.Authorization do
         where: session.tenant_id == ^tenant_id,
         lock: "FOR UPDATE"
       )
-      |> repo().one(log: false)
+      |> repo().one(@private_query)
 
     with :ok <- validate_claimable_session(session, redirect_uri),
          :ok <- validate_session_client(session),
@@ -716,27 +723,10 @@ defmodule Tango.Authorization do
 
   defp insert_candidate(session, token_response) do
     repo().transaction(fn ->
-      Tango.ConnectionLock.lock(repo(), session.provider_id, session.tenant_id)
-
-      current =
-        repo().one(
-          from(s in OAuthSession,
-            where: s.id == ^session.id and is_nil(s.invalidated_at),
-            lock: "FOR UPDATE"
-          ),
-          log: false
-        )
-
-      fields =
-        ~w(attempt_uuid provider_id tenant_id expected_connection_id expected_subject completion_mode intent_reference completion_origin oauth_client_id redirect_uri exchanged_at expires_at)a
-
-      unless current && Map.take(current, fields) == Map.take(session, fields) &&
-               !OAuthSession.expired?(current),
-             do: repo().rollback(:invalid_session)
-
-      with :ok <- validate_session_client(current),
-           :ok <- validate_staging_generation(current),
-           {:ok, result} <- write_candidate(current, token_response) do
+      with :ok <- Tango.Auth.lock_exchanged_session(repo(), session),
+           :ok <- validate_session_client(session),
+           :ok <- validate_staging_generation(session),
+           {:ok, result} <- write_candidate(session, token_response) do
         result
       else
         {:error, reason} -> repo().rollback(reason)
@@ -875,14 +865,13 @@ defmodule Tango.Authorization do
                  :completion_origin
                ])
            ),
-           log: false
+           @private_query
          ) do
       %Authorization{} = candidate -> {:ok, candidate}
       nil -> {:error, :invalid_completion}
     end
   end
 
-  # Resolve the route without credentials before taking the generation lock.
   # Session locks precede candidate locks so verification and session cleanup
   # cannot wait on one another in opposite order.
   defp lock_candidate(hash, tenant_id) do
@@ -893,9 +882,9 @@ defmodule Tango.Authorization do
              where: session.id == ^routing.oauth_session_id and is_nil(session.invalidated_at),
              lock: "FOR UPDATE"
            )
-           |> repo().one(),
+           |> repo().one(@private_query),
          %Authorization{} = candidate <-
-           candidate_query(hash, tenant_id) |> repo().one(log: false),
+           candidate_query(hash, tenant_id) |> repo().one(@private_query),
          :ok <- validate_verification_snapshot(routing, candidate),
          :ok <- validate_candidate_session(candidate, session),
          :ok <- validate_session_expiry(session) do

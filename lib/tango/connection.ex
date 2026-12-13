@@ -1068,7 +1068,7 @@ defmodule Tango.Connection do
 
     Ecto.Multi.new()
     |> Ecto.Multi.run(:cleanup, fn repo, _changes ->
-      {count, _} =
+      eligible =
         from(c in Connection,
           as: :expired,
           where: c.status == :expired,
@@ -1088,8 +1088,11 @@ defmodule Tango.Connection do
               )
             )
         )
-        |> repo.delete_all()
 
+      rows = repo.all(from(c in eligible, select: {c.id, {c.provider_id, c.tenant_id}}))
+      {ids, keys} = Enum.unzip(rows)
+      :ok = Tango.ConnectionLock.lock_ordered(repo, keys)
+      {count, _} = repo.delete_all(from(c in eligible, where: c.id in ^ids))
       {:ok, count}
     end)
     |> Ecto.Multi.run(:audit_log, fn repo, %{cleanup: count} ->

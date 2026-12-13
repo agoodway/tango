@@ -33,6 +33,114 @@ defmodule Tango.AuthorizationLockTest do
     end)
   end
 
+  test "direct exchange cannot replace a grant after session invalidation" do
+    bypass = Bypass.open()
+    tenant = Factory.tenant_id("direct")
+    redirect = "https://app.example.test/callback"
+
+    {provider, session, grant, state} =
+      Sandbox.unboxed_run(Repo, fn ->
+        p = Factory.create_provider("direct", bypass.port)
+        grant = Factory.create_connection(p, tenant)
+        {:ok, s} = Tango.create_session(p.slug, tenant, redirect_uri: redirect)
+        {:ok, url} = Tango.authorize_url(s.session_token)
+
+        {p, s, grant,
+         url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query() |> Map.fetch!("state")}
+      end)
+
+    on_exit(fn -> cleanup_provider(provider.id) end)
+    parent = self()
+
+    Bypass.expect_once(bypass, "POST", "/login/oauth/access_token", fn conn ->
+      send(parent, {:exchanging, self()})
+
+      receive do
+        :release ->
+          Plug.Conn.resp(
+            Plug.Conn.put_resp_content_type(conn, "application/json"),
+            200,
+            Jason.encode!(%{access_token: "synthetic-direct-access", token_type: "bearer"})
+          )
+      after
+        5000 -> Plug.Conn.resp(conn, 500, "timeout")
+      end
+    end)
+
+    task =
+      database_task(fn ->
+        Tango.exchange_code(state, "synthetic-code", tenant, redirect_uri: redirect)
+      end)
+
+    start_database_task(task)
+    assert_receive {:exchanging, pid}, 5000
+
+    Sandbox.unboxed_run(Repo, fn ->
+      {:ok, [t]} =
+        Tango.Erasure.inventory(Repo, kind: :attempt, after_id: session.id - 1, limit: 1)
+
+      assert {:ok, _} =
+               Ecto.Multi.new()
+               |> Tango.Erasure.multi_invalidate(:close, tenant, t)
+               |> Repo.transaction()
+    end)
+
+    send(pid, :release)
+    assert {:error, :invalid_session} = Task.await(task)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert Repo.reload!(grant).status == :active
+      assert Repo.reload!(session).invalidated_at
+    end)
+  end
+
+  test "expired cleanup waits for a reconnect and rechecks dependencies" do
+    tenant = Factory.tenant_id("cleanup")
+
+    {provider, grant} =
+      Sandbox.unboxed_run(Repo, fn ->
+        p = Factory.create_provider()
+        grant = Factory.create_expired_connection(p, tenant)
+        {p, grant}
+      end)
+
+    on_exit(fn -> cleanup_provider(provider.id) end)
+    parent = self()
+
+    first =
+      database_task(fn ->
+        Repo.transaction(fn ->
+          {:ok, s} =
+            Tango.create_authorization_session(provider.slug, tenant,
+              redirect_uri: "https://app.example.test/callback",
+              completion_origin: "https://app.example.test",
+              intent_reference: "synthetic-reconnect",
+              expected_connection_id: grant.id
+            )
+
+          send(parent, :bound)
+
+          receive do
+            :commit -> s.id
+          end
+        end)
+      end)
+
+    {holder, _} = start_database_task(first)
+    assert_receive :bound, 5000
+    second = database_task(&Tango.Connection.cleanup_expired_connections/0)
+    {waiter, _} = start_database_task(second)
+    await_blocked(waiter, holder)
+    send(first.pid, :commit)
+    assert {:ok, id} = Task.await(first)
+    assert {:ok, _} = Task.await(second)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert Repo.get!(OAuthSession, id).expected_connection_id == grant.id
+      assert Repo.reload!(grant).status == :expired
+    end)
+  end
+
   test "concurrent erasers serialize behind the exact generation and audit once" do
     {provider, tenant, _, candidate} = consume_fixture()
 
