@@ -40,8 +40,11 @@ defmodule Tango.AuthorizationSessionTest do
     provider: provider,
     tenant: tenant
   } do
+    uuid = Ecto.UUID.generate()
+
     assert {:ok, session} =
              Tango.create_authorization_session(provider.slug, tenant,
+               attempt_uuid: uuid,
                scopes: ["records.read"],
                redirect_uri: "https://api.example.test/callback",
                completion_origin: "https://app.example.test",
@@ -49,6 +52,7 @@ defmodule Tango.AuthorizationSessionTest do
                auth_params: %{"prompt" => "consent"}
              )
 
+    assert session.attempt_uuid == uuid
     assert session.completion_mode == :connection
     assert session.scopes == ["records.read"]
     assert session.oauth_client_id == provider.config["client_id"]

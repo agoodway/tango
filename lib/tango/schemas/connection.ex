@@ -74,6 +74,9 @@ defmodule Tango.Schemas.Connection do
   @required_fields [:provider_id, :tenant_id, :access_token, :status]
 
   schema "tango_connections" do
+    field(:refresh_inherited, :boolean, read_after_writes: true)
+    field(:grant_uuid, Ecto.UUID, read_after_writes: true)
+    field(:legacy_identity, :boolean, read_after_writes: true)
     belongs_to(:provider, Tango.Schemas.Provider)
     field(:tenant_id, :string)
     field(:account_subject, :string)

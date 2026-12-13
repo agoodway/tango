@@ -46,7 +46,8 @@ defmodule Tango.Migration do
       Tango.Migrations.V01,
       Tango.Migrations.V02,
       Tango.Migrations.V03,
-      Tango.Migrations.V04
+      Tango.Migrations.V04,
+      Tango.Migrations.V05
     ],
     tracking_object: {:table, "tango_providers"}
 end

@@ -144,7 +144,11 @@ defmodule Tango.Provider do
   def update_provider(%Provider{config: old_config} = provider, attrs) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:provider, fn repo, _changes ->
-      RedactedParams.update(repo, Provider.changeset(provider, attrs))
+      changeset = Provider.changeset(provider, attrs)
+
+      if Tango.Erasure.managed?() and Ecto.Changeset.changed?(changeset, :slug),
+        do: {:error, :managed_only},
+        else: RedactedParams.update(repo, changeset)
     end)
     |> Ecto.Multi.run(:audit_log, fn repo, %{provider: updated_provider} ->
       if updated_provider.config != old_config do
@@ -173,6 +177,12 @@ defmodule Tango.Provider do
 
   """
   def delete_provider(%Provider{} = provider) do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_delete_provider(provider)
+  end
+
+  defp unmanaged_delete_provider(provider) do
     Ecto.Multi.new()
     |> Ecto.Multi.update(:provider, Provider.changeset(provider, %{active: false}))
     |> Ecto.Multi.run(:audit_log, fn repo, %{provider: updated_provider} ->

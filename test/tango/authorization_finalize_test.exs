@@ -28,6 +28,30 @@ defmodule Tango.AuthorizationFinalizeTest do
     %{provider: provider, tenant: Factory.tenant_id("finalize")}
   end
 
+  test "managed replacement requires fresh material or stores nil without inheritance", ctx do
+    existing = connection(ctx)
+    {handle, candidate} = candidate(ctx, existing: existing, refresh_token: nil)
+    uuid = Ecto.UUID.generate()
+    opts = finalize_opts(ctx, candidate, existing.id) ++ [managed: true, grant_uuid: uuid]
+
+    finalize = fn options ->
+      Tango.multi_finalize_authorization(Ecto.Multi.new(), :grant, handle, ctx.tenant, options)
+      |> Repo.transaction()
+    end
+
+    assert {:error, :grant, :refresh_token_required, _} = finalize.(opts)
+    assert Repo.reload!(existing).status == :active
+
+    assert {:ok, %{grant: %{connection: successor}}} =
+             finalize.(Keyword.put(opts, :require_refresh_token, false))
+
+    assert successor.grant_uuid == uuid
+    refute successor.refresh_inherited
+    refute successor.refresh_token
+    assert successor.id != existing.id
+    assert Repo.reload!(existing).status == :revoked
+  end
+
   test "consumer rollback restores the active generation and leaves the handle usable", ctx do
     existing = connection(ctx, scopes: ["records.read"])
     {handle, candidate} = candidate(ctx, existing: existing)
@@ -114,6 +138,7 @@ defmodule Tango.AuthorizationFinalizeTest do
                )
              )
 
+    assert replacement.refresh_inherited
     assert replacement.refresh_token == existing.refresh_token
   end
 

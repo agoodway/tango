@@ -122,6 +122,43 @@ defmodule Tango.AuthorizationTest do
     %{bypass: bypass, provider: provider, tenant: Factory.tenant_id("authorization")}
   end
 
+  test "invalidation during token exchange fences the late insert", ctx do
+    session = authorization_session(ctx)
+    state = encoded_state(session)
+    parent = self()
+    response = token_response()
+
+    Bypass.expect_once(ctx.bypass, "POST", "/oauth/token", fn conn ->
+      send(parent, {:exchange, self()})
+
+      receive do
+        :release ->
+          Plug.Conn.resp(
+            Plug.Conn.put_resp_content_type(conn, "application/json"),
+            200,
+            Jason.encode!(response)
+          )
+      end
+    end)
+
+    worker =
+      Task.async(fn ->
+        Tango.stage_authorization(state, "code", ctx.tenant, redirect_uri: session.redirect_uri)
+      end)
+
+    assert_receive {:exchange, pid}, 5000
+    {:ok, [t]} = Tango.Erasure.inventory(Repo, kind: :attempt, after_id: session.id - 1, limit: 1)
+
+    assert {:ok, _} =
+             Ecto.Multi.new()
+             |> Tango.Erasure.multi_invalidate(:close, ctx.tenant, t)
+             |> Repo.transaction()
+
+    send(pid, :release)
+    assert {:error, :invalid_session} = Task.await(worker)
+    refute Repo.get_by(Authorization, oauth_session_id: session.id)
+  end
+
   test "stage stores an opaque encrypted candidate without replacing the active connection",
        ctx do
     active = active_connection(ctx)
@@ -441,13 +478,12 @@ defmodule Tango.AuthorizationTest do
   end
 
   defp active_connection(ctx, suffix \\ "default") do
-    Factory.create_connection(ctx.provider, "#{ctx.tenant}-#{suffix}", %{
+    Factory.create_connection(ctx.provider, ctx.tenant, %{
       "access_token" => "active-token-#{suffix}",
       "refresh_token" => "active-refresh-#{suffix}",
       "scope" => "records.read"
     })
     |> Ecto.Changeset.change(%{
-      tenant_id: ctx.tenant,
       account_subject: "subject-1",
       oauth_client_id: ctx.provider.config["client_id"]
     })

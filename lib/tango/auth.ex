@@ -35,7 +35,9 @@ defmodule Tango.Auth do
   @spec create_session(String.t(), String.t(), keyword()) :: session_result()
   def create_session(provider_name, tenant_id, opts \\ [])
       when is_binary(provider_name) and is_binary(tenant_id) do
-    create_session_transaction(provider_name, tenant_id, opts, :legacy)
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: create_session_transaction(provider_name, tenant_id, opts, :legacy)
   end
 
   @doc """
@@ -56,13 +58,18 @@ defmodule Tango.Auth do
            :ok <- Tango.Validation.validate_tenant_id(tenant_id),
            {:ok, provider} <- Tango.Provider.get_provider(provider_name),
            {:ok, oauth_config} <- Tango.Provider.get_oauth_client(provider),
+           :ok <- Tango.ConnectionLock.lock(repo, provider.id, tenant_id),
+           {:ok, uuid} <- Tango.Erasure.identity(opts, :attempt_uuid),
            {:ok, validated_opts} <-
              validate_session_options(repo, provider, tenant_id, opts, mode) do
         session_opts =
           validated_opts
           |> Keyword.put(:oauth_client_id, oauth_config.client_id)
 
-        changeset = OAuthSession.create_session(provider.id, tenant_id, session_opts)
+        changeset =
+          OAuthSession.create_session(provider.id, tenant_id, session_opts)
+          |> Tango.Erasure.assign(:attempt_uuid, uuid)
+
         {:ok, %{provider: provider, changeset: changeset}}
       else
         {:error, :not_found} -> {:error, :provider_not_found}
@@ -70,7 +77,10 @@ defmodule Tango.Auth do
       end
     end)
     |> Ecto.Multi.run(:create_session, fn repo, %{validate: %{changeset: changeset}} ->
-      repo.insert(changeset)
+      case repo.insert(changeset, log: false) do
+        {:error, _} -> {:error, :invalid_session}
+        result -> result
+      end
     end)
     |> Ecto.Multi.run(:audit_log, fn repo,
                                      %{validate: %{provider: provider}, create_session: session} ->
@@ -381,7 +391,14 @@ defmodule Tango.Auth do
   def exchange_code(state, authorization_code, tenant_id, opts)
       when is_binary(state) and is_binary(authorization_code) and is_binary(tenant_id) and
              is_list(opts) do
-    # Use Ecto.Multi for atomic transaction management
+    if Tango.Erasure.managed?() do
+      {:error, :managed_only}
+    else
+      direct_exchange(state, authorization_code, tenant_id, opts)
+    end
+  end
+
+  defp direct_exchange(state, authorization_code, tenant_id, opts) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:validate, fn _repo, _changes ->
       with :ok <- Tango.Validation.validate_state(state),
@@ -499,6 +516,12 @@ defmodule Tango.Auth do
   """
   @spec cleanup_expired_sessions() :: cleanup_result()
   def cleanup_expired_sessions do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_cleanup_expired_sessions()
+  end
+
+  defp unmanaged_cleanup_expired_sessions do
     expired_cutoff = session_cleanup_cutoff()
 
     {count, _} =
@@ -533,7 +556,7 @@ defmodule Tango.Auth do
         {:error, :session_not_found}
 
       session ->
-        if session_expired?(session) do
+        if session.invalidated_at || session_expired?(session) do
           {:error, :session_expired}
         else
           {:ok, session}

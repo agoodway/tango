@@ -33,6 +33,112 @@ defmodule Tango.AuthorizationLockTest do
     end)
   end
 
+  test "concurrent erasers serialize behind the exact generation and audit once" do
+    {provider, tenant, _, candidate} = consume_fixture()
+
+    t =
+      Sandbox.unboxed_run(Repo, fn ->
+        {:ok, [t]} =
+          Tango.Erasure.inventory(Repo,
+            kind: :attempt,
+            after_id: candidate.oauth_session_id - 1,
+            limit: 1
+          )
+
+        assert {:ok, _} =
+                 Ecto.Multi.new()
+                 |> Tango.Erasure.multi_invalidate(:close, tenant, t)
+                 |> Repo.transaction()
+
+        t
+      end)
+
+    parent = self()
+    multi = Ecto.Multi.new() |> Tango.Erasure.multi_erase(:erase, tenant, t)
+
+    first =
+      database_task(fn ->
+        multi
+        |> Ecto.Multi.run(:hold, fn _, _ ->
+          send(parent, :deleted)
+
+          receive do
+            :commit -> {:ok, :commit}
+          end
+        end)
+        |> Repo.transaction()
+      end)
+
+    {holder, _} = start_database_task(first)
+    assert_receive :deleted, 5000
+    second = database_task(fn -> Repo.transaction(multi) end)
+    {waiter, _} = start_database_task(second)
+    await_blocked(waiter, holder)
+    send(first.pid, :commit)
+    assert {:ok, %{erase: %{sessions: 1}}} = Task.await(first)
+    assert {:ok, %{erase: :already_absent}} = Task.await(second)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert Repo.aggregate(
+               from(a in AuditLog,
+                 where: a.provider_id == ^provider.id and a.event_type == :credential_erased
+               ),
+               :count
+             ) == 1
+    end)
+  end
+
+  test "invalidation fences a paused verifier and consumption, then removes only that attempt" do
+    {provider, tenant, handle, candidate} = consume_fixture()
+    parent = self()
+
+    verifier =
+      database_task(fn ->
+        Tango.verify_authorization(handle, tenant, {PausedVerifier, parent: parent},
+          provider: provider.slug,
+          intent_reference: candidate.intent_reference
+        )
+      end)
+
+    start_database_task(verifier)
+    assert_receive {:verifier_ready, pid}, 5000
+
+    t =
+      Sandbox.unboxed_run(Repo, fn ->
+        {:ok, [t]} =
+          Tango.Erasure.inventory(Repo,
+            kind: :attempt,
+            after_id: candidate.oauth_session_id - 1,
+            limit: 1
+          )
+
+        assert t.candidate_id == candidate.id
+
+        assert {:ok, _} =
+                 Ecto.Multi.new()
+                 |> Tango.Erasure.multi_invalidate(:close, tenant, t)
+                 |> Repo.transaction()
+
+        t
+      end)
+
+    send(pid, :release)
+    assert {:error, :invalid_completion} = Task.await(verifier)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert {:error, :proof, :invalid_completion, _} =
+               Repo.transaction(consume_multi(provider, tenant, handle, candidate))
+
+      assert {:ok, %{erase: %{candidates: 1, sessions: 1}}} =
+               Ecto.Multi.new()
+               |> Tango.Erasure.multi_erase(:erase, tenant, t)
+               |> Repo.transaction()
+
+      assert :ok = Tango.Erasure.verify_absent(Repo, tenant, t)
+      refute Repo.get(Authorization, candidate.id)
+    end)
+  end
+
   test "provider and tenant lock serializes transactions" do
     provider_id = System.unique_integer([:positive])
     tenant_id = "lock-#{System.unique_integer([:positive])}"

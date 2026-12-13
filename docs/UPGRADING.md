@@ -2,6 +2,10 @@
 
 Newest version first. For new installs, see [SETUP.md](SETUP.md).
 
+## Unreleased V05
+
+Follow the [managed erasure and upgrade guide](erasure.md). This checkout requires V05 in all modes. Rollback is restricted once issuance history exists.
+
 ## Upgrading to 0.4.4
 
 Use `{:tango, "~> 0.4.4"}`. This is a security fix with no schema change: 0.4.2

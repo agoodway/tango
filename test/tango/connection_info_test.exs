@@ -7,6 +7,7 @@ defmodule Tango.ConnectionInfoTest do
   @info_fields [
     :account_subject,
     :expires_at,
+    :grant_uuid,
     :granted_scopes,
     :id,
     :provider_slug,
@@ -14,7 +15,7 @@ defmodule Tango.ConnectionInfoTest do
     :tenant_id
   ]
 
-  test "info has exactly seven credential-free fields" do
+  test "info has exactly eight credential-free fields" do
     bypass = Bypass.open()
     {:ok, requests} = Agent.start_link(fn -> 0 end)
 

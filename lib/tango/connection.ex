@@ -191,6 +191,7 @@ defmodule Tango.Connection do
 
   defp select_connection_info(query) do
     select(query, [c, p], %ConnectionInfo{
+      grant_uuid: c.grant_uuid,
       id: c.id,
       tenant_id: c.tenant_id,
       provider_slug: p.slug,
@@ -821,6 +822,12 @@ defmodule Tango.Connection do
   end
 
   defp revoke_locked_connection(connection_id, tenant_id) do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_revoke_locked_connection(connection_id, tenant_id)
+  end
+
+  defp unmanaged_revoke_locked_connection(connection_id, tenant_id) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:locked_connection, fn repo, _changes ->
       with {:ok, routing} <- load_connection_routing(repo, connection_id, tenant_id),
@@ -965,6 +972,12 @@ defmodule Tango.Connection do
 
   """
   def revoke_tenant_connections(tenant_id) when is_binary(tenant_id) do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_revoke_tenant_connections(tenant_id)
+  end
+
+  defp unmanaged_revoke_tenant_connections(tenant_id) do
     Ecto.Multi.new()
     |> Ecto.Multi.run(:revoke, fn repo, _changes ->
       revoke_locked_generations(repo, where(Connection, [c], c.tenant_id == ^tenant_id))
@@ -999,6 +1012,12 @@ defmodule Tango.Connection do
 
   """
   def revoke_provider_connections(provider_name) when is_binary(provider_name) do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_revoke_provider_connections(provider_name)
+  end
+
+  defp unmanaged_revoke_provider_connections(provider_name) do
     with {:ok, provider} <- Tango.Provider.get_provider(provider_name) do
       do_revoke_provider_connections(provider, provider_name)
     end
@@ -1039,14 +1058,35 @@ defmodule Tango.Connection do
 
   """
   def cleanup_expired_connections do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_cleanup_expired_connections()
+  end
+
+  defp unmanaged_cleanup_expired_connections do
     cleanup_cutoff = cleanup_cutoff_date()
 
     Ecto.Multi.new()
     |> Ecto.Multi.run(:cleanup, fn repo, _changes ->
       {count, _} =
         from(c in Connection,
+          as: :expired,
           where: c.status == :expired,
-          where: c.updated_at < ^cleanup_cutoff
+          where: c.updated_at < ^cleanup_cutoff,
+          where:
+            not exists(
+              from(s in Tango.Schemas.OAuthSession,
+                where: s.expected_connection_id == parent_as(:expired).id
+              )
+            ),
+          where:
+            not exists(
+              from(a in Tango.Schemas.Authorization,
+                where:
+                  a.expected_connection_id == parent_as(:expired).id or
+                    a.verified_connection_id == parent_as(:expired).id
+              )
+            )
         )
         |> repo.delete_all()
 

@@ -11,6 +11,7 @@ defmodule Tango.ConnectionInfo do
   @enforce_keys [:id, :tenant_id, :provider_slug, :status]
   defstruct [
     :id,
+    :grant_uuid,
     :tenant_id,
     :provider_slug,
     :status,
@@ -23,6 +24,7 @@ defmodule Tango.ConnectionInfo do
 
   @type t :: %__MODULE__{
           id: integer(),
+          grant_uuid: Ecto.UUID.t(),
           tenant_id: String.t(),
           provider_slug: String.t(),
           status: status(),

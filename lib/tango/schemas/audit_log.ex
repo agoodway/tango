@@ -61,6 +61,8 @@ defmodule Tango.Schemas.AuditLog do
         :token_refresh_failed,
         :connection_auth_failed,
         :connection_revoked,
+        :credential_erased,
+        :attempt_invalidated,
         :connection_expired,
         :provider_created,
         :provider_updated,

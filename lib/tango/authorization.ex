@@ -67,6 +67,7 @@ defmodule Tango.Authorization do
            Tango.Auth.decode_state_safely(encoded_state),
          %OAuthSession{} = session <-
            repo().get_by(OAuthSession, state: original_state, tenant_id: tenant_id),
+         true <- is_nil(session.invalidated_at),
          true <- Tango.Auth.staged_session?(session),
          true <- is_binary(session.redirect_uri) and is_binary(session.intent_reference),
          :ok <- Tango.Validation.validate_completion_origin(session.completion_origin) do
@@ -98,6 +99,12 @@ defmodule Tango.Authorization do
   """
   @spec cleanup_expired_authorizations() :: {:ok, non_neg_integer()} | {:error, term()}
   def cleanup_expired_authorizations do
+    if Tango.Erasure.managed?(),
+      do: {:error, :managed_only},
+      else: unmanaged_cleanup_expired_authorizations()
+  end
+
+  defp unmanaged_cleanup_expired_authorizations do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
     stale =
@@ -130,7 +137,8 @@ defmodule Tango.Authorization do
   end
 
   @doc """
-  Verifies a staged candidate and stores only its safe identity proof.
+  Creates a new grant from a verified candidate. Pass a canonical grant_uuid
+  to bind issuance. In managed mode only the candidate can supply a required refresh token.
   """
   def multi_finalize_authorization(multi, name, handle, tenant_id, opts)
       when is_binary(handle) and is_binary(tenant_id) and is_list(opts) do
@@ -183,24 +191,15 @@ defmodule Tango.Authorization do
     with :ok <- validate_transaction_repo(transaction_repo),
          :ok <- validate_completion_options(opts, :connection),
          {:ok, hash} <- decode_handle(handle),
-         {:ok, routing} <- load_candidate_routing(hash, tenant_id),
-         :ok <- validate_completion_mode(routing, :connection),
-         :ok <-
-           Tango.ConnectionLock.lock(
-             transaction_repo,
-             routing.provider_id,
-             routing.tenant_id
-           ),
          {:ok, candidate, provider} <- lock_candidate(hash, tenant_id),
          :ok <- validate_completion_mode(candidate, :connection),
-         :ok <- validate_verification_snapshot(routing, candidate),
          :ok <- validate_finalize_candidate(candidate, provider, tenant_id, opts),
          {:ok, current} <- lock_expected_generation(transaction_repo, candidate),
          :ok <- validate_finalize_generation(transaction_repo, candidate, current),
          :ok <- validate_required_scopes(candidate, opts),
          {:ok, refresh_token} <- finalized_refresh_token(candidate, current, opts),
          {:ok, connection} <-
-           insert_finalized_connection(transaction_repo, candidate, current, refresh_token),
+           insert_finalized_connection(transaction_repo, candidate, current, refresh_token, opts),
          {:ok, consumed} <- consume_candidate(transaction_repo, candidate) do
       {:ok,
        %{
@@ -398,11 +397,13 @@ defmodule Tango.Authorization do
   end
 
   defp finalized_refresh_token(%Authorization{refresh_token: refresh_token}, _current, _opts)
-       when is_binary(refresh_token),
+       when is_binary(refresh_token) and refresh_token != "",
        do: {:ok, refresh_token}
 
-  defp finalized_refresh_token(candidate, current, opts),
-    do: refresh_token_for(candidate, current, Keyword.get(opts, :require_refresh_token, false))
+  defp finalized_refresh_token(candidate, current, opts) do
+    predecessor = if Tango.Erasure.managed?() or opts[:managed] == true, do: nil, else: current
+    refresh_token_for(candidate, predecessor, Keyword.get(opts, :require_refresh_token, false))
+  end
 
   defp refresh_token_for(_candidate, nil, true), do: {:error, :refresh_token_required}
   defp refresh_token_for(_candidate, nil, _required?), do: {:ok, nil}
@@ -467,8 +468,9 @@ defmodule Tango.Authorization do
     MapSet.subset?(MapSet.new(candidate_scopes || []), MapSet.new(current_scopes || []))
   end
 
-  defp insert_finalized_connection(transaction_repo, candidate, current, refresh_token) do
-    with :ok <- revoke_current_generation(transaction_repo, current) do
+  defp insert_finalized_connection(transaction_repo, candidate, current, refresh_token, opts) do
+    with {:ok, uuid} <- Tango.Erasure.identity(opts, :grant_uuid),
+         :ok <- revoke_current_generation(transaction_repo, current) do
       Tango.RedactedParams.insert(
         transaction_repo,
         Connection.changeset(%Connection{}, %{
@@ -484,6 +486,11 @@ defmodule Tango.Authorization do
           status: :active,
           last_used_at: DateTime.utc_now() |> DateTime.truncate(:second)
         })
+        |> Ecto.Changeset.put_change(
+          :refresh_inherited,
+          is_nil(candidate.refresh_token) and not is_nil(refresh_token)
+        )
+        |> Tango.Erasure.assign(:grant_uuid, uuid)
       )
       |> normalize_finalize_write()
     end
@@ -617,13 +624,23 @@ defmodule Tango.Authorization do
   end
 
   defp claim_locked_session(original_state, tenant_id, redirect_uri) do
+    route =
+      from(s in OAuthSession,
+        where: s.state == ^original_state and s.tenant_id == ^tenant_id,
+        select: {s.id, s.provider_id}
+      )
+
+    {id, provider_id} = repo().one(route, log: false) || repo().rollback(:invalid_session)
+    Tango.ConnectionLock.lock(repo(), provider_id, tenant_id)
+
     session =
       from(session in OAuthSession,
+        where: session.id == ^id and is_nil(session.invalidated_at),
         where: session.state == ^original_state,
         where: session.tenant_id == ^tenant_id,
         lock: "FOR UPDATE"
       )
-      |> repo().one()
+      |> repo().one(log: false)
 
     with :ok <- validate_claimable_session(session, redirect_uri),
          :ok <- validate_session_client(session),
@@ -698,6 +715,47 @@ defmodule Tango.Authorization do
   end
 
   defp insert_candidate(session, token_response) do
+    repo().transaction(fn ->
+      Tango.ConnectionLock.lock(repo(), session.provider_id, session.tenant_id)
+
+      current =
+        repo().one(
+          from(s in OAuthSession,
+            where: s.id == ^session.id and is_nil(s.invalidated_at),
+            lock: "FOR UPDATE"
+          ),
+          log: false
+        )
+
+      fields =
+        ~w(attempt_uuid provider_id tenant_id expected_connection_id expected_subject completion_mode intent_reference completion_origin oauth_client_id redirect_uri exchanged_at expires_at)a
+
+      unless current && Map.take(current, fields) == Map.take(session, fields) &&
+               !OAuthSession.expired?(current),
+             do: repo().rollback(:invalid_session)
+
+      with :ok <- validate_session_client(current),
+           :ok <- validate_staging_generation(current),
+           {:ok, result} <- write_candidate(current, token_response) do
+        result
+      else
+        {:error, reason} -> repo().rollback(reason)
+      end
+    end)
+  end
+
+  defp validate_staging_generation(session) do
+    if Tango.Erasure.managed?() do
+      session
+      |> Map.take([:completion_mode, :expected_connection_id, :tenant_id, :provider_id])
+      |> then(&struct!(Authorization, &1))
+      |> validate_generation()
+    else
+      :ok
+    end
+  end
+
+  defp write_candidate(session, token_response) do
     handle = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
@@ -757,7 +815,6 @@ defmodule Tango.Authorization do
          :ok <- validate_generation(candidate) do
       {candidate, provider}
     else
-      nil -> repo().rollback(:invalid_completion)
       {:error, reason} -> repo().rollback(reason)
     end
   end
@@ -801,30 +858,58 @@ defmodule Tango.Authorization do
   end
 
   defp load_candidate_routing(hash, tenant_id) do
-    case repo().get_by(Authorization, handle_hash: hash, tenant_id: tenant_id) do
+    case repo().one(
+           from(a in Authorization,
+             where: a.handle_hash == ^hash and a.tenant_id == ^tenant_id,
+             select:
+               struct(a, [
+                 :id,
+                 :oauth_session_id,
+                 :completion_mode,
+                 :provider_id,
+                 :tenant_id,
+                 :oauth_client_id,
+                 :expected_connection_id,
+                 :expected_subject,
+                 :intent_reference,
+                 :completion_origin
+               ])
+           ),
+           log: false
+         ) do
       %Authorization{} = candidate -> {:ok, candidate}
       nil -> {:error, :invalid_completion}
     end
   end
 
-  # Connection finalization acquires its generation lock before this reload.
+  # Resolve the route without credentials before taking the generation lock.
   # Session locks precede candidate locks so verification and session cleanup
   # cannot wait on one another in opposite order.
   defp lock_candidate(hash, tenant_id) do
     with {:ok, routing} <- load_candidate_routing(hash, tenant_id),
+         :ok <- Tango.ConnectionLock.lock(repo(), routing.provider_id, tenant_id),
          %OAuthSession{} = session <-
            from(session in OAuthSession,
-             where: session.id == ^routing.oauth_session_id,
+             where: session.id == ^routing.oauth_session_id and is_nil(session.invalidated_at),
              lock: "FOR UPDATE"
            )
            |> repo().one(),
-         %Authorization{} = candidate <- candidate_query(hash, tenant_id) |> repo().one(),
-         :ok <- validate_candidate_session(candidate, session) do
+         %Authorization{} = candidate <-
+           candidate_query(hash, tenant_id) |> repo().one(log: false),
+         :ok <- validate_verification_snapshot(routing, candidate),
+         :ok <- validate_candidate_session(candidate, session),
+         :ok <- validate_session_expiry(session) do
       {:ok, candidate, lock_candidate_provider(candidate)}
     else
       nil -> {:error, :invalid_completion}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp validate_session_expiry(session) do
+    if Tango.Erasure.managed?() and OAuthSession.expired?(session),
+      do: {:error, :expired_completion},
+      else: :ok
   end
 
   defp lock_candidate_provider(%Authorization{completion_mode: :consume} = candidate) do
@@ -974,8 +1059,8 @@ defmodule Tango.Authorization do
   end
 
   defp consume_open_candidate(hash, tenant_id) do
-    case candidate_query(hash, tenant_id) |> repo().one() do
-      %Authorization{consumed_at: nil} = candidate ->
+    case lock_candidate(hash, tenant_id) do
+      {:ok, %Authorization{consumed_at: nil} = candidate, _} ->
         candidate
         |> Authorization.changeset(%{
           consumed_at: DateTime.utc_now() |> DateTime.truncate(:second),
@@ -1027,6 +1112,8 @@ defmodule Tango.Authorization do
 
   defp bind_connection_subject(connection, subject) do
     repo().transaction(fn ->
+      Tango.ConnectionLock.lock(repo(), connection.provider_id, connection.tenant_id)
+
       from(stored in Connection,
         where: stored.id == ^connection.id,
         where: stored.tenant_id == ^connection.tenant_id,
