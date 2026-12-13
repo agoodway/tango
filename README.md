@@ -6,7 +6,7 @@
 
 > OAuth integrations for Phoenix — sessions, encrypted tokens, and multi-tenant connections.
 
-The unreleased source requires [schema V05](docs/erasure.md), including for deployments that keep the default lifecycle.
+Tango 0.5.0 requires [schema V05](docs/erasure.md), including for deployments that keep the default lifecycle.
 
 Tango is an Elixir library for third-party OAuth in Phoenix apps. It is
 compatible with [Nango's provider catalog](https://docs.nango.dev/integrations)
@@ -33,7 +33,7 @@ Add `tango` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:tango, "~> 0.4.4"}
+    {:tango, "~> 0.5.0"}
   ]
 end
 ```

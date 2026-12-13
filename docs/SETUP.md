@@ -1,6 +1,6 @@
 # Setup
 
-This checkout requires [V05 and its upgrade procedure](erasure.md) before serving traffic. Published 0.4.x instructions below describe earlier releases.
+Tango 0.5.0 requires [V05 and its upgrade procedure](erasure.md) before serving traffic. The 0.4.x instructions below describe earlier releases.
 
 ## Configuration
 

@@ -1,4 +1,4 @@
-# Managed credential retirement and erasure (unreleased V05)
+# Managed credential retirement and erasure (V05)
 
 Retirement stops future active grant lookups after commit. Invalidation closes a session to staged claim, candidate insertion, verification, finalization and proof consumption. Neither action deletes credentials. Erasure deletes the entire targeted row set from the live database. It makes no network calls.
 

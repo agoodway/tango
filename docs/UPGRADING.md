@@ -2,9 +2,9 @@
 
 Newest version first. For new installs, see [SETUP.md](SETUP.md).
 
-## Unreleased V05
+## Upgrading to 0.5.0
 
-Follow the [managed erasure and upgrade guide](erasure.md). This checkout requires V05 in all modes. Rollback is restricted once issuance history exists.
+Use `{:tango, "~> 0.5.0"}`. Tango 0.5.0 requires schema V05 in all modes. Follow the [managed erasure and upgrade guide](erasure.md). Rollback is restricted once issuance history exists.
 
 ## Upgrading to 0.4.4
 
