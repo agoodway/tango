@@ -142,6 +142,19 @@ mix coveralls
 mix quality
 ```
 
+## AI agents
+
+The `tango` skill in the
+[GoodSkills](https://github.com/agoodway/GoodSkills/tree/main/skills/tango)
+repository teaches an AI agent how to install and configure Tango, run OAuth
+flows, upgrade schema versions and debug connection and refresh errors. Install
+it in the current project, or globally with `-g`:
+
+```bash
+npx skills add agoodway/GoodSkills --skill tango
+npx skills add agoodway/GoodSkills --skill tango -g
+```
+
 ## License
 
 See [LICENSE](https://github.com/agoodway/tango/blob/main/LICENSE).
